@@ -1429,3 +1429,158 @@ mod test {
         assert_eq!(result, vec![(2, 3), (8, 2), (3, 3)]);
     }
 }
+
+/// Kani proofs for the read-only [`IdRanges`] queries. Each proof starts from an arbitrary
+/// well-formed set (sorted, non-empty, non-overlapping, never touching) of up to
+/// [`proofs::MAX`] ranges with arbitrary `u32` clocks. Run with `cargo kani -p yrs`.
+///
+/// The operations that change a set are covered by `exhaustive::small_clock_domain`
+/// instead: Kani does not finish on them, because splicing entries into a `SmallVec`
+/// is too costly for its solver.
+#[cfg(kani)]
+mod proofs {
+    use super::IdRanges;
+    use smallvec::SmallVec;
+    use std::ops::Range;
+
+    /// The most ranges an input set holds.
+    pub(super) const MAX: usize = 2;
+
+    fn any_set() -> IdRanges<()> {
+        let len: usize = kani::any_where(|n| *n <= MAX);
+        let mut raw: SmallVec<[(Range<u32>, ()); 1]> = SmallVec::new();
+        for i in 0..MAX {
+            if i < len {
+                let r: Range<u32> = kani::any::<u32>()..kani::any::<u32>();
+                kani::assume(r.start < r.end);
+                if let Some((prev, _)) = raw.last() {
+                    kani::assume(prev.end < r.start);
+                }
+                raw.push((r, ()));
+            }
+        }
+        IdRanges::from_raw(raw)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn contains_clock_agrees_with_a_linear_scan() {
+        let r = any_set();
+        let clock = kani::any();
+        let expected = r.as_slice().iter().any(|(x, _)| x.contains(&clock));
+        assert_eq!(r.contains_clock(clock), expected);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn find_start_returns_the_first_range_ending_after_the_clock() {
+        let r = any_set();
+        let clock = kani::any();
+        let expected = r.as_slice().iter().position(|(x, _)| x.end > clock);
+        assert_eq!(r.find_start(clock), expected);
+    }
+}
+
+/// Checks the set operations against their definitions on every input over a small clock
+/// domain: every list of up to three inserted ranges, then every removal; and every pair of
+/// two-range sets through merge, exclude and intersect.
+#[cfg(test)]
+mod exhaustive {
+    use super::IdRanges;
+    use std::ops::Range;
+
+    /// Clocks run over `0..N`; ranges are every `start..end` with both ends in `0..N`.
+    const N: u32 = 5;
+
+    fn all_ranges() -> Vec<Range<u32>> {
+        (0..N).flat_map(|s| (0..N).map(move |e| s..e)).collect()
+    }
+
+    fn covers(ranges: &[Range<u32>], clock: u32) -> bool {
+        ranges.iter().any(|r| r.contains(&clock))
+    }
+
+    /// `r` is normalized and covers exactly the clocks `expected` accepts.
+    fn check(r: &IdRanges<()>, what: &str, inputs: &[Range<u32>], expected: impl Fn(u32) -> bool) {
+        let s = r.as_slice();
+        for (i, (x, _)) in s.iter().enumerate() {
+            assert!(
+                x.start < x.end,
+                "{what} left an empty range: {inputs:?} -> {r:?}"
+            );
+            if let Some((next, _)) = s.get(i + 1) {
+                assert!(
+                    x.end < next.start,
+                    "{what} is not normalized: {inputs:?} -> {r:?}"
+                );
+            }
+        }
+        for c in 0..=N {
+            assert_eq!(
+                r.contains_clock(c),
+                expected(c),
+                "{what} at {c}: {inputs:?} -> {r:?}"
+            );
+            assert_eq!(
+                r.find_start(c),
+                s.iter().position(|(x, _)| x.end > c),
+                "{what} find_start({c}): {inputs:?} -> {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn small_clock_domain() {
+        let all = all_ranges();
+        for a in &all {
+            for b in &all {
+                for c in &all {
+                    let ins = [a.clone(), b.clone(), c.clone()];
+                    let mut r = IdRanges::new();
+                    for x in &ins {
+                        r.insert(x.clone());
+                    }
+                    check(&r, "insert", &ins, |k| covers(&ins, k));
+                    for d in &all {
+                        let mut q = r.clone();
+                        q.remove(d.clone());
+                        let inputs = [a.clone(), b.clone(), c.clone(), d.clone()];
+                        check(&q, "remove", &inputs, |k| {
+                            covers(&ins, k) && !d.contains(&k)
+                        });
+                    }
+                }
+            }
+        }
+        for a1 in &all {
+            for a2 in &all {
+                for b1 in &all {
+                    for b2 in &all {
+                        let ai = [a1.clone(), a2.clone()];
+                        let bi = [b1.clone(), b2.clone()];
+                        let inputs = [a1.clone(), a2.clone(), b1.clone(), b2.clone()];
+                        let a = IdRanges::from_ranges(ai.clone());
+                        let b = IdRanges::from_ranges(bi.clone());
+
+                        let mut m = a.clone();
+                        m.merge(&b);
+                        check(&m, "merge", &inputs, |k| covers(&ai, k) || covers(&bi, k));
+
+                        let mut x = a.clone();
+                        x.exclude(&b);
+                        check(&x, "exclude", &inputs, |k| {
+                            covers(&ai, k) && !covers(&bi, k)
+                        });
+
+                        let mut i = a.clone();
+                        i.intersect(&b);
+                        check(&i, "intersect", &inputs, |k| {
+                            covers(&ai, k) && covers(&bi, k)
+                        });
+                    }
+                }
+            }
+        }
+    }
+}

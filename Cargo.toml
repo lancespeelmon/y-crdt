@@ -23,6 +23,7 @@ unused_imports = "allow" # 12
 unused_mut = "allow" # 5
 unused_assignments = "allow" # 2
 unused_parens = "allow" # 1
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
 missing_safety_doc = "allow" # 214
