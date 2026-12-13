@@ -1429,3 +1429,203 @@ mod test {
         assert_eq!(result, vec![(2, 3), (8, 2), (3, 3)]);
     }
 }
+
+/// Kani proofs for the read-only [`IdRanges`] queries. Each proof starts from an arbitrary
+/// well-formed set (sorted, non-empty, non-overlapping, never touching) of up to
+/// [`proofs::MAX`] ranges with arbitrary `u32` clocks. Run with `cargo kani -p yrs`.
+///
+/// The operations that change a set are covered by the `exhaustive` tests instead: Kani
+/// runs out of memory on them, even for sets of a single range.
+#[cfg(kani)]
+mod proofs {
+    use super::IdRanges;
+    use smallvec::SmallVec;
+    use std::ops::Range;
+
+    /// The most ranges an input set holds.
+    pub(super) const MAX: usize = 2;
+
+    fn any_set() -> IdRanges<()> {
+        let len: usize = kani::any_where(|n| *n <= MAX);
+        let mut raw: SmallVec<[(Range<u32>, ()); 1]> = SmallVec::new();
+        for i in 0..MAX {
+            if i < len {
+                let r: Range<u32> = kani::any::<u32>()..kani::any::<u32>();
+                kani::assume(r.start < r.end);
+                if let Some((prev, _)) = raw.last() {
+                    kani::assume(prev.end < r.start);
+                }
+                raw.push((r, ()));
+            }
+        }
+        IdRanges::from_raw(raw)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn contains_clock_agrees_with_a_linear_scan() {
+        let r = any_set();
+        let clock = kani::any();
+        let expected = r.as_slice().iter().any(|(x, _)| x.contains(&clock));
+        assert_eq!(r.contains_clock(clock), expected);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn find_start_returns_the_first_range_ending_after_the_clock() {
+        let r = any_set();
+        let clock = kani::any();
+        let expected = r.as_slice().iter().position(|(x, _)| x.end > clock);
+        assert_eq!(r.find_start(clock), expected);
+    }
+}
+
+/// Checks the operations that change an [`IdRanges`] against their definitions on every
+/// input over a small clock domain.
+///
+/// The model of a range list is a [`Model`]: the value at each clock, if any. Every model
+/// has exactly one well-formed range list, so comparing with [`ranges_of`] checks both the
+/// clocks an operation covers and that its result is sorted, non-empty and coalesced.
+#[cfg(test)]
+mod exhaustive {
+    use super::{IdRanges, Merge};
+    use smallvec::SmallVec;
+    use std::fmt::Debug;
+    use std::ops::Range;
+
+    /// A value whose merge is a bitwise or.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct Bits(u8);
+
+    impl Merge for Bits {
+        fn merge(&mut self, other: &Self) {
+            self.0 |= other.0;
+        }
+    }
+
+    /// The value at each clock of the domain, counted from its first clock.
+    type Model<T, const N: usize> = [Option<T>; N];
+
+    /// Every model whose clocks are either empty or hold one of `values`.
+    fn all_models<T: Copy, const N: usize>(values: &[T]) -> Vec<Model<T, N>> {
+        let mut models = vec![[None; N]];
+        for i in 0..N {
+            for j in 0..models.len() {
+                for v in values {
+                    let mut m = models[j];
+                    m[i] = Some(*v);
+                    models.push(m);
+                }
+            }
+        }
+        models
+    }
+
+    /// The well-formed range list of `model`, with its first clock at `base`.
+    fn ranges_of<T: Merge + Copy, const N: usize>(model: &Model<T, N>, base: u32) -> IdRanges<T> {
+        let mut raw: SmallVec<[(Range<u32>, T); 1]> = SmallVec::new();
+        let mut i = 0;
+        while i < N {
+            let start = i;
+            i += 1;
+            if let Some(v) = model[start] {
+                while i < N && model[i] == Some(v) {
+                    i += 1;
+                }
+                raw.push((base + start as u32..base + i as u32, v));
+            }
+        }
+        IdRanges::from_raw(raw)
+    }
+
+    fn merged<T: Merge + Copy>(mut a: T, b: T) -> T {
+        a.merge(&b);
+        a
+    }
+
+    /// Checks every operation on every model over `N` clocks starting at `base`.
+    fn check_all<T: Merge + Copy + Debug, const N: usize>(values: &[T], base: u32) {
+        let models = all_models::<T, N>(values);
+        for a in &models {
+            let ra = ranges_of(a, base);
+
+            // Kani proves the queries for any clock, but does not run with the other tests.
+            for (i, value) in a.iter().enumerate() {
+                let clock = base + i as u32;
+                assert_eq!(
+                    ra.contains_clock(clock),
+                    value.is_some(),
+                    "{ra:?} at {clock}"
+                );
+                let first = ra.iter().position(|(r, _)| r.end > clock);
+                assert_eq!(ra.find_start(clock), first, "{ra:?} at {clock}");
+            }
+
+            // Every range, the empty and reversed ones included.
+            for start in 0..=N {
+                for end in 0..=N {
+                    let range = base + start as u32..base + end as u32;
+                    let inside = |i: usize| start <= i && i < end;
+
+                    for v in values {
+                        let mut r = ra.clone();
+                        r.insert_with(range.clone(), *v);
+                        let expected: Model<T, N> = std::array::from_fn(|i| match a[i] {
+                            Some(old) if inside(i) => Some(merged(old, *v)),
+                            None if inside(i) => Some(*v),
+                            old => old,
+                        });
+                        assert_eq!(r, ranges_of(&expected, base), "{ra:?} + {range:?} {v:?}");
+                    }
+
+                    let mut r = ra.clone();
+                    r.remove(range.clone());
+                    let expected: Model<T, N> =
+                        std::array::from_fn(|i| a[i].filter(|_| !inside(i)));
+                    assert_eq!(r, ranges_of(&expected, base), "{ra:?} - {range:?}");
+                }
+            }
+
+            for b in &models {
+                let rb = ranges_of(b, base);
+
+                let mut r = ra.clone();
+                r.merge(&rb);
+                let expected: Model<T, N> = std::array::from_fn(|i| match (a[i], b[i]) {
+                    (Some(x), Some(y)) => Some(merged(x, y)),
+                    (x, y) => x.or(y),
+                });
+                assert_eq!(r, ranges_of(&expected, base), "{ra:?} merge {rb:?}");
+
+                let mut r = ra.clone();
+                r.exclude(&rb);
+                let expected: Model<T, N> =
+                    std::array::from_fn(|i| a[i].filter(|_| b[i].is_none()));
+                assert_eq!(r, ranges_of(&expected, base), "{ra:?} exclude {rb:?}");
+
+                let mut r = ra.clone();
+                r.intersect(&rb);
+                let expected: Model<T, N> =
+                    std::array::from_fn(|i| a[i].zip(b[i]).map(|(x, y)| merged(x, y)));
+                assert_eq!(r, ranges_of(&expected, base), "{ra:?} intersect {rb:?}");
+            }
+        }
+    }
+
+    /// Sets of up to four ranges, at both ends of the clock space.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn set_operations_match_their_definitions() {
+        check_all::<(), 7>(&[()], 0);
+        check_all::<(), 7>(&[()], u32::MAX - 7);
+    }
+
+    /// Ranges that carry values, where neighbours touch when their values differ. They end at the last clock;
+    /// the test above covers both ends.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn value_operations_match_their_definitions() {
+        let values = [Bits(1), Bits(2), Bits(3)];
+        check_all::<Bits, 5>(&values, u32::MAX - 5);
+    }
+}
